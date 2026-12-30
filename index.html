@@ -646,7 +646,21 @@
       <ul class="reg-list" id="rLista"></ul>
     </div>
     <div class="card">
-      <h2>Copia de seguridad <span class="muted">tus datos están en este móvil</span></h2>
+      <h2>Sincronizar móvil y ordenador <span class="muted" id="syEstado">sin conectar</span></h2>
+      <div id="syForm">
+        <div class="field"><label for="syUser">Tu usuario de GitHub</label><input id="syUser" type="text" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+        <div class="field"><label for="syRepo">Repositorio PRIVADO de datos</label><input id="syRepo" type="text" value="finanzas-datos" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+        <div class="field"><label for="syToken">Clave (token)</label><input id="syToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="mini" id="syConectar">Conectar</button>
+        <button type="button" class="mini" id="syAhora" hidden>Sincronizar ahora</button>
+        <button type="button" class="mini" id="sySalir" hidden>Desconectar</button>
+      </div>
+      <p class="reg-msg" id="syMsg" role="status"></p>
+    </div>
+    <div class="card">
+      <h2>Copia de seguridad <span class="muted">por si acaso</span></h2>
       <p class="hint" style="margin-top:0">Haz una copia de vez en vez. Si borras los datos de Safari, se pierden los de esta página. Con "Importar" recuperas una copia o cargas datos nuevos.</p>
       <div class="btn-row">
         <button type="button" class="mini" id="bkDescargar">Descargar copia</button>
@@ -1544,27 +1558,56 @@ function aplicarFinCfg(d){
 /* Base de datos local: guarda todo en este móvil (localStorage), con la misma interfaz que usaba la versión de Claude. */
 const localDb = (function(){
   const KEY = "mis-finanzas-v1";
-  let S = { gastos:{}, ingresos:{}, config:{} };
-  try { const raw = localStorage.getItem(KEY); if (raw){ const p = JSON.parse(raw); S = { gastos:p.gastos||{}, ingresos:p.ingresos||{}, config:p.config||{} }; } } catch(e){}
+  let S = { gastos:{}, ingresos:{}, config:{}, borrados:{} };
+  let alCambiar = () => {};
+  try { const raw = localStorage.getItem(KEY); if (raw){ const p = JSON.parse(raw); S = { gastos:p.gastos||{}, ingresos:p.ingresos||{}, config:p.config||{}, borrados:p.borrados||{} }; } } catch(e){}
   const subs = [];
   const col = n => S[n] || (S[n] = {});
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){ throw { code:"almacenamiento" }; } };
   const notify = () => subs.forEach(f => f());
   const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  const run = fn => new Promise((ok, no) => { try { const r = fn(); save(); notify(); ok(r); } catch(e){ no(e); } });
+  const run = fn => new Promise((ok, no) => { try { const r = fn(); save(); notify(); alCambiar(); ok(r); } catch(e){ no(e); } });
+  const marca = d => Object.assign({}, d, { _m: Date.now() });
   return {
     collection(n){ return {
       onSnapshot(cb){ const f = () => cb({ docs: Object.keys(col(n)).map(id => ({ id, data: () => col(n)[id] })) }); subs.push(f); f(); },
-      add(data){ return run(() => { const id = newId(); col(n)[id] = data; return { id }; }); }
+      add(data){ return run(() => { const id = newId(); col(n)[id] = marca(data); return { id }; }); }
     }; },
     doc(path){ const i = path.indexOf("/"), n = path.slice(0, i), id = path.slice(i+1); return {
       onSnapshot(cb){ const f = () => { const d = col(n)[id]; cb({ exists: !!d, data: () => d }); }; subs.push(f); f(); },
-      set(data){ return run(() => { col(n)[id] = data; }); },
-      update(data){ return run(() => { col(n)[id] = Object.assign({}, col(n)[id], data); }); },
-      delete(){ return run(() => { delete col(n)[id]; }); }
+      set(data){ return run(() => { col(n)[id] = marca(data); delete S.borrados[path]; }); },
+      update(data){ return run(() => { col(n)[id] = marca(Object.assign({}, col(n)[id], data)); }); },
+      delete(){ return run(() => { delete col(n)[id]; S.borrados[path] = Date.now(); }); }
     }; },
     exportar(){ return JSON.stringify(S); },
-    importar(o){ return run(() => { S = { gastos:o.gastos||{}, ingresos:o.ingresos||{}, config:o.config||{} }; }); }
+    importar(o){ return run(() => {
+      const t = Date.now(), borrados = Object.assign({}, S.borrados);
+      const nuevo = { gastos:{}, ingresos:{}, config:{}, borrados };
+      ["gastos","ingresos","config"].forEach(n => {
+        Object.keys(S[n]).forEach(id => { borrados[n+"/"+id] = t; });
+        Object.keys(o[n]||{}).forEach(id => { nuevo[n][id] = Object.assign({}, o[n][id], { _m:t }); delete borrados[n+"/"+id]; });
+      });
+      S = nuevo;
+    }); },
+    alCambiar(f){ alCambiar = f; },
+    /* Une los datos de otro dispositivo: en cada apunte gana el cambio más reciente */
+    fusionar(o){
+      const antes = JSON.stringify(S);
+      const borrados = Object.assign({}, o.borrados||{});
+      Object.keys(S.borrados).forEach(k => { borrados[k] = Math.max(S.borrados[k], borrados[k]||0); });
+      const res = { gastos:{}, ingresos:{}, config:{}, borrados };
+      ["gastos","ingresos","config"].forEach(n => {
+        const a = S[n]||{}, b = (o[n]||{});
+        Array.from(new Set(Object.keys(a).concat(Object.keys(b)))).sort().forEach(id => {
+          let v = a[id];
+          if (b[id] && (!v || (b[id]._m||0) > (v._m||0))) v = b[id];
+          const bt = borrados[n+"/"+id] || 0;
+          if (v && !(bt && bt >= (v._m||0))) res[n][id] = v;
+        });
+      });
+      S = res;
+      if (JSON.stringify(S) !== antes){ save(); notify(); }
+    }
   };
 })();
 
@@ -1709,6 +1752,74 @@ rEl("rMes").addEventListener("change", () => { rMesSel = rEl("rMes").value; rend
 rEl("tipoGasto").addEventListener("click", () => { if (rEditId) return; rTipo = "gasto"; aplicaTipo(false); });
 rEl("tipoIngreso").addEventListener("click", () => { if (rEditId) return; rTipo = "ingreso"; aplicaTipo(false); });
 
+/* ================= Sincronización con un repositorio privado de GitHub ================= */
+const SY_KEY = "mis-finanzas-sync";
+let syCfg = null, syOcupado = false, syPendiente = false, syTimer = null;
+try { syCfg = JSON.parse(localStorage.getItem(SY_KEY) || "null"); } catch(e){}
+function syMsg(t, err){ const m = rEl("syMsg"); m.textContent = t || ""; m.className = "reg-msg" + (err ? " err" : ""); }
+function syPinta(){
+  const on = !!syCfg;
+  rEl("syForm").hidden = on; rEl("syConectar").hidden = on; rEl("syAhora").hidden = !on; rEl("sySalir").hidden = !on;
+  rEl("syEstado").textContent = on ? "conectado" : "sin conectar";
+}
+function syApi(cfg, ruta, opciones){
+  return fetch("https://api.github.com/repos/" + encodeURIComponent(cfg.user) + "/" + encodeURIComponent(cfg.repo) + ruta,
+    Object.assign({ cache:"no-store", headers:{ Authorization:"Bearer " + cfg.token, Accept:"application/vnd.github+json" } }, opciones));
+}
+function syError(st){
+  if (st === 401) return "La clave no es válida o ha caducado.";
+  if (st === 403) return "La clave no tiene permiso para escribir (Contents: Read and write).";
+  if (st === 404) return "No encuentro el repositorio, o la clave no tiene acceso a él.";
+  return "Error de GitHub (" + st + ").";
+}
+const aB64 = s => btoa(unescape(encodeURIComponent(s)));
+const deB64 = s => decodeURIComponent(escape(atob(s.replace(/\s/g, ""))));
+async function sincronizar(reintento){
+  if (!syCfg) return;
+  if (syOcupado){ syPendiente = true; return; }
+  syOcupado = true; rEl("syEstado").textContent = "sincronizando…";
+  let conflicto = false;
+  try {
+    const r = await syApi(syCfg, "/contents/datos.json");
+    let sha = null, remoto = "";
+    if (r.ok){ const j = await r.json(); sha = j.sha; remoto = deB64(j.content); localDb.fusionar(JSON.parse(remoto)); }
+    else if (r.status !== 404) throw new Error(syError(r.status));
+    const local = localDb.exportar();
+    if (local !== remoto){
+      const body = { message:"Actualizar datos", content:aB64(local) };
+      if (sha) body.sha = sha;
+      const p = await syApi(syCfg, "/contents/datos.json", { method:"PUT", body:JSON.stringify(body) });
+      if (p.status === 409 || p.status === 422) conflicto = true;
+      else if (!p.ok) throw new Error(syError(p.status));
+    }
+    rEl("syEstado").textContent = "al día " + new Date().toLocaleTimeString("es-ES", { hour:"2-digit", minute:"2-digit" });
+    syMsg("");
+  } catch(e){
+    rEl("syEstado").textContent = "sin sincronizar";
+    syMsg(e && e.message && !/fetch|load failed|network/i.test(e.message) ? e.message : "Sin conexión. Se sincronizará más tarde.", true);
+  }
+  syOcupado = false;
+  if (conflicto && !reintento) return sincronizar(true);
+  if (syPendiente){ syPendiente = false; return sincronizar(); }
+}
+rEl("syConectar").addEventListener("click", async () => {
+  const cfg = { user:rEl("syUser").value.trim(), repo:rEl("syRepo").value.trim(), token:rEl("syToken").value.trim() };
+  if (!cfg.user || !cfg.repo || !cfg.token){ syMsg("Rellena las tres casillas.", true); return; }
+  syMsg("Comprobando…");
+  try {
+    const r = await syApi(cfg, "");
+    if (!r.ok){ syMsg(syError(r.status), true); return; }
+    const info = await r.json();
+    if (!info.private){ syMsg("Ese repositorio es PÚBLICO. Usa uno privado para tus datos.", true); return; }
+  } catch(e){ syMsg("Sin conexión. Inténtalo de nuevo.", true); return; }
+  syCfg = cfg; try { localStorage.setItem(SY_KEY, JSON.stringify(cfg)); } catch(e){}
+  rEl("syToken").value = ""; syPinta(); sincronizar();
+});
+rEl("syAhora").addEventListener("click", () => sincronizar());
+rEl("sySalir").addEventListener("click", () => { syCfg = null; try { localStorage.removeItem(SY_KEY); } catch(e){} syPinta(); syMsg("Desconectado. Tus datos siguen en este dispositivo."); });
+localDb.alCambiar(() => { clearTimeout(syTimer); syTimer = setTimeout(() => sincronizar(), 1500); });
+if (document.addEventListener) document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sincronizar(); });
+
 /* Copia de seguridad */
 function bkAviso(t, err){ const m = rEl("bkMsg"); m.textContent = t || ""; m.className = "reg-msg" + (err ? " err" : ""); }
 rEl("bkDescargar").addEventListener("click", () => {
@@ -1756,6 +1867,7 @@ buildCats(); limpiarRegistro(); renderRegistro();
 { const t = tabFromHash(); if (t) showTab(t); }
 
 /* ---------- Init ---------- */
+syPinta(); setTimeout(() => sincronizar(), 0);
 rEl("finSueldo").value = SUELDO_BANCO; rEl("finTarjeta").value = TARJETA_COMIDA; rEl("finObjetivo").value = OBJETIVO_MENSUAL;
 renderFinanzas();
 renderStats();
